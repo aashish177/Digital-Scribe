@@ -13,6 +13,7 @@ from config import Config
 import json
 import logging
 import re
+import time
 import uuid
 import sys
 import os
@@ -52,13 +53,34 @@ workflow_app_hitl = create_content_workflow(enable_hitl=True)
 jobs: Dict[str, Dict[str, Any]] = {}
 
 
+def forget_job(request_id: str) -> None:
+    """Drop a job and its checkpointed run state (chunks, findings, drafts)."""
+    jobs.pop(request_id, None)
+    for workflow in (workflow_app, workflow_app_hitl):
+        try:
+            workflow.checkpointer.delete_thread(request_id)
+        except Exception as e:
+            logger.warning(f"Could not delete run state for {request_id[:8]}: {e}")
+
+
+def sweep_jobs(now: Optional[float] = None) -> None:
+    """Forget finished or abandoned runs once they are older than JOB_TTL_SECONDS."""
+    now = now or time.time()
+    expired = [rid for rid, j in jobs.items()
+               if j["status"] in ("completed", "failed", "awaiting_approval")
+               and now - j.get("created_at", now) > Config.JOB_TTL_SECONDS]
+    for rid in expired:
+        forget_job(rid)
+
+
 def add_job(request_id: str, job: Dict[str, Any]) -> None:
-    """Store a job, dropping the oldest finished ones past the cap."""
-    jobs[request_id] = job
+    """Store a job, dropping expired ones and the oldest finished ones past the cap."""
+    sweep_jobs()
+    jobs[request_id] = {"created_at": time.time(), **job}
     if len(jobs) > Config.MAX_JOBS_IN_MEMORY:
         finished = [rid for rid, j in jobs.items() if j["status"] in ("completed", "failed")]
         for rid in finished[: len(jobs) - Config.MAX_JOBS_IN_MEMORY]:
-            jobs.pop(rid, None)
+            forget_job(rid)
 
 
 def webhook_allowed(url: Optional[HttpUrl]) -> bool:
@@ -103,7 +125,7 @@ class GenerationRequest(BaseModel):
     languages: Optional[List[str]] = Field(default_factory=list, max_length=3)
     generate_image: Optional[bool] = True
     generate_social_posts: Optional[bool] = True
-    source: Literal["builtin", "documents"] = "builtin"
+    source: Literal["builtin", "documents", "web"] = "builtin"
     workspace_id: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
 async def send_webhook(url: str, payload: dict):
@@ -189,6 +211,8 @@ async def generate_content(req: GenerationRequest, background_tasks: BackgroundT
             raise HTTPException(status_code=400, detail="Upload at least one document first")
         collection = workspace_collection(req.workspace_id)
         overview = [{"name": d["name"], "preview": d.get("preview", "")} for d in docs.values()]
+    if req.source == "web" and not Config.TAVILY_API_KEY:
+        raise HTTPException(status_code=400, detail="Web search isn't set up on this server")
     request_id = str(uuid.uuid4())
     settings = {
         "word_count": req.word_count,
@@ -196,6 +220,7 @@ async def generate_content(req: GenerationRequest, background_tasks: BackgroundT
         "languages": [lang.strip()[:30] for lang in req.languages or [] if lang.strip()],
         "generate_image": req.generate_image,
         "generate_social_posts": req.generate_social_posts,
+        "source": req.source,
         "collection": collection,
         "source_overview": overview,
     }
@@ -281,6 +306,7 @@ async def approve_content(request_id: str, background_tasks: BackgroundTasks):
 
 @app.get("/api/v1/status/{request_id}")
 async def get_status(request_id: str):
+    sweep_jobs()
     if request_id not in jobs:
         raise HTTPException(status_code=404, detail="Request ID not found")
     job = jobs[request_id]
@@ -289,8 +315,21 @@ async def get_status(request_id: str):
         resp["brief"] = job["result"].get("brief")
     return resp
 
+@app.get("/api/v1/config")
+async def get_config():
+    """Which optional features this server has turned on."""
+    return {"web_search": bool(Config.TAVILY_API_KEY)}
+
+
+def source_kind(settings: dict) -> str:
+    if settings.get("source"):
+        return settings["source"]
+    return "documents" if settings.get("collection", "research") != "research" else "builtin"
+
+
 @app.get("/api/v1/content/{request_id}")
 async def get_content(request_id: str):
+    sweep_jobs()
     if request_id not in jobs:
         raise HTTPException(status_code=404, detail="Request ID not found")
     job = jobs[request_id]
@@ -317,7 +356,7 @@ async def get_content(request_id: str):
         "social_media_posts_by_language": result.get("social_media_posts_by_language"),
         "generated_images": result.get("generated_images"),
         "sources": source_list,
-        "source_kind": "documents" if (job.get("settings") or {}).get("collection", "research") != "research" else "builtin",
+        "source_kind": source_kind(job.get("settings") or {}),
         "execution_times": result.get("execution_times") or {},
         "edit_notes": result.get("edit_notes"),
         "agents": summarize_run(result),
